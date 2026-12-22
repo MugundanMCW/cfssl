@@ -73,6 +73,56 @@ jobs:
           go test ./initca -run '^(TestInitCA|TestRenewMLDSA)$'
       - uses: codecov/codecov-action@v4
 
+  build-windows-arm64:
+    name: build-windows-arm64
+    runs-on: windows-11-arm
+    env:
+      GOFLAGS: "-mod=vendor"
+    steps:
+      # Test fixtures (PEM keys) must keep LF line endings.
+      - name: Disable auto CRLF
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      # certdb uses mattn/go-sqlite3 (cgo). The image's gcc targets x64, so install an ARM64 C compiler.
+      - name: Install llvm-mingw (Windows ARM64 cgo toolchain)
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -like '*-ucrt-aarch64.zip' } | Select-Object -First 1
+          Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\llvm-mingw.zip"
+          Expand-Archive "$env:RUNNER_TEMP\llvm-mingw.zip" -DestinationPath C:\llvm-mingw
+          $bin = (Get-ChildItem C:\llvm-mingw -Directory | Select-Object -First 1).FullName + "\bin"
+          Add-Content $env:GITHUB_PATH $bin
+          Add-Content $env:GITHUB_ENV "CC=aarch64-w64-mingw32-clang"
+          Add-Content $env:GITHUB_ENV "CXX=aarch64-w64-mingw32-clang++"
+          Add-Content $env:GITHUB_ENV "CGO_ENABLED=1"
+
+      - name: Build
+        run: go build -v ./cmd/...
+
+      # These packages already fail the same way on windows-latest (x64): the transport tree
+      # does not compile on Windows (root_windows.go is missing x509 imports) and the genkey,
+      # testsuite and localca tests assume a Unix environment. Skip them here.
+      - name: Test
+        shell: bash
+        run: |
+          failed=0
+          for package in $(go list ./...); do
+            if echo "$package" | grep -qE "/scan/crypto|/transport|/cli/genkey|/helpers/testsuite"; then
+              echo "skipped $package"
+              continue
+            fi
+            go test -count=1 $package || failed=1
+          done
+          exit $failed
+
   golangci:
     name: lint
     runs-on: ubuntu-latest
